@@ -2,111 +2,156 @@
   <img src="assets/logo.png" alt="TessyClone Logo" width="600">
 </p>
 
-# TessyClone
+# TessyClone v2 — Linux UEFI Edition
 
-**TessyClone** è un'utility di clonazione dischi raw ad alte prestazioni per ambiente **Windows PE (WinPE x64)**, sviluppata in **C# / .NET 8 (Windows Forms)**. È progettata per duplicare rapidamente un disco master (1-a-N) su uno o più dischi di destinazione, automatizzando le operazioni post-clonazione e la preparazione dell'immagine ISO avviabile con supporto BIOS/UEFI e driver Intel RST/VMD.
+**TessyClone** è un sistema live avviabile da chiavetta USB per **clonare un disco Windows master su uno o più dischi contemporaneamente (1-a-N)**. Parte in pochi secondi, mostra un'interfaccia grafica touch/mouse/tastiera e fa tutto da solo: tabella delle partizioni, copia intelligente, espansione della partizione Windows e pulizia post-clonazione.
 
-## Download Diretto (Consigliato)
+La v2 è una riscrittura completa: la vecchia versione basata su **WinPE / C#** è stata sostituita da un mini sistema **Linux (Alpine)** con motore in **Go** e interfaccia nativa **C++ (SDL2 + Dear ImGui)**. La ISO passa da ~1,8 GB a **~41 MB**.
 
-[![Scarica WinPE_Cloner_x64.iso](https://img.shields.io/badge/Download_ISO-WinPE__Cloner__x64.iso-0078D6?style=for-the-badge&logo=windows)](https://github.com/xT3SSY/TessyClone/releases/latest/download/WinPE_Cloner_x64.iso)
+> La versione WinPE originale (v1.0) è conservata nel branch [`winpe-legacy`](https://github.com/xT3SSY/TessyClone/tree/winpe-legacy) e nella release [v1.0](https://github.com/xT3SSY/TessyClone/releases/tag/v1.0).
 
-- **Download diretto (pronta per Rufus):** [Scarica l'ultima `WinPE_Cloner_x64.iso`](https://github.com/xT3SSY/TessyClone/releases/latest/download/WinPE_Cloner_x64.iso)
-- **Tutte le versioni e changelog:** [Pagina delle Releases](https://github.com/xT3SSY/TessyClone/releases/latest)
+## Download
 
-### Avvio rapido in 3 passaggi
+[![Scarica TessyClone_Linux_x64.iso](https://img.shields.io/badge/Download_ISO-TessyClone__Linux__x64.iso-2EA043?style=for-the-badge&logo=linux&logoColor=white)](https://github.com/xT3SSY/TessyClone/releases/latest/download/TessyClone_Linux_x64.iso)
 
-1. **Scarica** [`WinPE_Cloner_x64.iso`](https://github.com/xT3SSY/TessyClone/releases/latest/download/WinPE_Cloner_x64.iso).
-2. **Flasha** la ISO su una chiavetta USB con **Rufus** (o copiala su Ventoy).
-3. **Avvia** il PC da chiavetta USB (supporto Dual-Boot BIOS e UEFI).
+- **Download diretto:** [`TessyClone_Linux_x64.iso`](https://github.com/xT3SSY/TessyClone/releases/latest/download/TessyClone_Linux_x64.iso)
+- **Tutte le versioni e changelog:** [Releases](https://github.com/xT3SSY/TessyClone/releases)
 
-## Funzioni Principali
+### Avvio rapido
 
-- **Clonazione 1-a-N ad alte prestazioni**: copia raw Direct I/O con buffer allineati da 512 KB, disponibile in modalità **sequenziale** (un disco alla volta) o **parallela** (fino a 2 dischi simultaneamente).
-- **TRIM preventivo e Zero-Skip**: esegue un comando TRIM sull'intero disco di destinazione prima della scrittura e salta automaticamente i blocchi composti esclusivamente da zeri (rilevamento SIMD), riducendo i tempi di clonazione e l'usura degli SSD.
-- **Pulizia dischi (Wipe) e gestione GPT**: permette di pulire rapidamente i dischi di destinazione o convertirli in formato GPT direttamente dall'interfaccia grafica.
-- **Espansione automatica delle partizioni**: se il disco di destinazione ha una capacità superiore al disco sorgente (di almeno 1 GB), la partizione principale viene estesa automaticamente per sfruttare tutto lo spazio disponibile.
-- **Rigenerazione BCD e firma disco**: aggiorna la firma del disco e rigenera il Boot Configuration Data (BCD) post-clonazione per garantire il corretto avvio del sistema operativo clonato.
-- **Spegnimento automatico**: opzione integrata per spegnere il PC al termine della procedura (`wpeutil shutdown` con fallback `ExitWindowsEx`).
+1. **Scarica** la ISO.
+2. **Scrivila** su una chiavetta USB con **Rufus** (schema partizione **GPT**, destinazione **UEFI**) oppure copiala su **Ventoy**.
+3. **Avvia** il PC dalla chiavetta (menu di boot UEFI). Se l'avvio viene bloccato, **disattiva il Secure Boot** dal BIOS/UEFI.
+4. Scegli il **disco sorgente**, spunta le **destinazioni**, scegli la modalità e premi **Clona su Selezionati**.
 
-## Struttura del Repository
+**Requisiti:** PC x86_64 con firmware **UEFI** (l'avvio Legacy/BIOS non è supportato).
+
+## Funzioni principali
+
+### Clonazione intelligente 1-a-N
+- **Il disco sorgente viene letto una sola volta**, anche con molte destinazioni: i dati passano da un buffer in RAM da 64 MB e vengono scritti in parallelo su tutti i dischi (multicast).
+- **Copia solo i dati usati**: le partizioni **NTFS** ed **ext2/3/4** vengono copiate con `partclone`, saltando lo spazio libero. Le altre partizioni (EFI, MSR, BitLocker, sconosciute) vengono copiate blocco per blocco.
+- **Una destinazione sola → copia diretta** disco-a-disco (`partclone -b`), senza passaggi intermedi.
+
+### Tre modalità di clonazione
+| Modalità | Quando usarla |
+|---|---|
+| **1 alla volta (Sicura)** | Alimentazione limitata o adattatori economici: un disco dopo l'altro, in copia diretta. |
+| **Max 2 alla volta** | Compromesso tra velocità e carico su alimentatore/chipset. |
+| **Tutti insieme (Multicast)** | Massima velocità: tutte le destinazioni in parallelo da un'unica lettura. |
+
+Con le modalità a gruppi, i dischi vengono ordinati in automatico: prima gli NVMe nativi (x4/x2), poi gli NVMe su slot x1, poi SATA e infine USB.
+
+### Dischi più grandi, uguali o più piccoli
+- **Destinazione uguale o più grande**: la tabella GPT viene copiata identica, con **Disk GUID e GUID delle partizioni preservati** (il BCD di Windows resta valido). Se il disco è più grande di almeno 256 MB, la partizione di **ripristino (WinRE) viene spostata in fondo** e la **partizione Windows viene espansa** con `ntfsresize` per usare tutto lo spazio.
+- **Destinazione più piccola**: viene creato uno schema GPT UEFI standard (EFI + MSR + Windows + WinRE) dimensionato sul nuovo disco, sempre con i GUID originali. La partizione Windows viene copiata **a livello di file** con `wimcapture | wimapply` in streaming, senza file intermedi. Basta che lo spazio occupato sulla sorgente, più 1 GB, entri nel disco di destinazione.
+- **Sorgenti MBR** supportate per destinazioni uguali o più grandi.
+
+### Preparazione e finalizzazione automatiche
+- **TRIM preventivo** (`blkdiscard`) delle destinazioni SSD/NVMe prima della scrittura (saltato se il disco è già vuoto), poi `wipefs` e azzeramento delle vecchie tabelle.
+- **Pulizia di `hiberfil.sys` e `swapfile.sys`** con `ntfs-3g`, così il PC clonato si avvia a freddo anche se la sorgente aveva l'Avvio rapido attivo.
+- Preparazione e finalizzazione girano **in parallelo** su tutti i dischi.
+
+### Affidabilità
+- **Isolamento dei dischi guasti**: se una destinazione dà errore di I/O, viene esclusa e le altre proseguono fino alla fine.
+- **Watchdog anti-blocco**: un disco che non scrive per più di 30 secondi (tipico di alcuni NVMe che si bloccano) viene espulso automaticamente per non fermare gli altri.
+- **Rilevamento della disconnessione della sorgente**, con interruzione immediata.
+- **Controlli di sicurezza**: la sorgente non può mai essere scelta come destinazione; capienza e dimensione dei settori vengono verificate prima di iniziare.
+
+### Interfaccia e strumenti
+- Interfaccia grafica nativa a schermo intero (framebuffer/DRM, senza Xorg), con mouse, tastiera e touchscreen.
+- Avanzamento in tempo reale: percentuale, velocità media mobile, tempo trascorso, tempo stimato e stato di ogni disco.
+- **Pulisci Dischi**: cancella completamente le destinazioni selezionate (TRIM + wipefs + azzeramento GPT/MBR).
+- **Spegni PC al termine**, con conto alla rovescia di 10 secondi annullabile.
+- **Report di sessione**: al termine viene salvato un file `.txt` con dischi, esiti, velocità e diagnostica (`lsblk`, `dmesg`) nella cartella `TessyClone_Reports` della chiavetta (o in `/tmp` se la chiavetta è in sola lettura).
+- Scorciatoie: **F5** aggiorna l'elenco dischi, **F12** apre una shell di emergenza.
+- Supporto a controller **Intel VMD/RST**, NVMe, SATA/AHCI, USB (UAS) e Thunderbolt, hub e periferiche USB-C.
+
+## Come funziona
+
+```text
+┌───────────────────────────┐   JSON su stdin/stdout   ┌─────────────────────────────┐
+│ GUI  (C++, SDL2, ImGui)    │ ───────────────────────▶ │ Motore (Go)                  │
+│ /usr/bin/tessyclone        │ ◀─────────────────────── │ /usr/bin/tessyclone-engine   │
+└───────────────────────────┘   progresso, stati, log  └──────────────┬──────────────┘
+                                                                       │ avvia e coordina
+                                          partclone · wimlib · sgdisk · ntfs-3g · ntfsresize
+```
+
+- **GUI** (`gui/src`): disegna l'interfaccia direttamente su framebuffer/DRM e legge l'input da `evdev`.
+- **Motore** (`internal/engine`, `internal/disks`): rileva i dischi da `/sys` e `blkid`, pianifica la clonazione e coordina gli strumenti di sistema.
+- **Sistema live**: kernel `linux-lts` di Alpine con initramfs compresso `zstd`, avviato da GRUB2 UEFI. Il tutto gira in RAM: la chiavetta può essere rimossa dopo l'avvio.
+
+## Struttura del repository
 
 ```text
 TessyClone/
-├── assets/                     # Sfondi personalizzati per WinPE (winpe.jpg/bmp, setup.jpg/bmp, winre.jpg)
-├── Drivers/                    # Cartella locale per driver Intel RST/VMD (esclusa da Git)
-├── WinPE_CloneApp/
-│   └── WinPECloner/            # Codice sorgente C# (.NET 8 Windows Forms)
-├── Build-TessyClone-ISO.ps1    # Script PowerShell principale per assemblare boot.wim e la ISO
-├── install.ps1                 # Script di installazione e build automatica one-liner
-├── winpeshl.ini                # Configurazione avvio automatico di TessyClone.exe in WinPE
-├── .gitignore
-├── LICENSE
-└── README.md
+├── assets/                      # Logo
+├── boot/grub/grub.cfg           # Menu di avvio GRUB (normale / debug)
+├── build/
+│   ├── build-win-native.py      # Build della ISO su Windows senza WSL/Docker
+│   └── build-iso.sh             # Build della ISO su Linux/WSL2/Docker (Alpine)
+├── cmd/tessyclone-engine/       # Entrypoint del motore (protocollo IPC JSON)
+├── internal/
+│   ├── disks/                   # Rilevamento dischi, partizioni, spazio usato
+│   └── engine/                  # Clonazione, pulizia, report, spegnimento
+├── gui/
+│   ├── src/                     # Interfaccia C++ (framebuffer, evdev, client motore)
+│   └── third_party/             # Dear ImGui, nlohmann/json (MIT)
+├── rootfs/init                  # Script di avvio del sistema live
+├── Build-Linux-ISO.ps1          # Wrapper di build per Windows (WSL2 → Docker → nativo)
+├── Dockerfile                   # Ambiente di build Alpine
+└── go.mod
 ```
 
-## Compilazione da sorgente (Opzionale)
+## Compilare la ISO
 
-Se preferisci generare autonomamente la ISO invece di scaricare la release precompilata, puoi usare lo script automatico `install.ps1` oppure eseguire manualmente i passaggi di build.
+Il risultato è `TessyClone_Linux_x64.iso` nella cartella del progetto.
 
-### Installazione rapida su un altro PC (`install.ps1`)
-
-Per configurare e compilare **TessyClone** da zero su un nuovo PC Windows in modo completamente automatico, apri **PowerShell come Amministratore** ed esegui:
+### Su Windows 11 (consigliato)
 
 ```powershell
-irm https://raw.githubusercontent.com/xT3SSY/TessyClone/main/install.ps1 | iex
+.\Build-Linux-ISO.ps1
 ```
 
-Lo script `install.ps1` installa automaticamente tramite `winget` i prerequisiti mancanti (Git, .NET 8 SDK, Windows ADK Deployment Tools e WinPE Add-on), clona il repository in `%USERPROFILE%\Documents\TessyClone`, scarica e integra automaticamente nella ISO anche i driver **Intel RST/VMD** e genera il file finale `WinPE_Cloner_x64.iso` senza alcun passaggio manuale.
+Lo script sceglie in automatico **WSL2**, poi **Docker**, altrimenti la **build nativa Windows**. Per forzare una modalità: `.\Build-Linux-ISO.ps1 -Mode NativeWindows` (oppure `WSL`, `Docker`).
 
-### Prerequisiti per la Build manuale
+Requisiti della build nativa (`build/build-win-native.py`):
+- **Python 3.10+**
+- **Go 1.24+**
+- **zstd**
+- **oscdimg.exe** (Windows ADK, Deployment Tools)
 
-Per compilare manualmente l'applicazione e generare l'immagine ISO avviabile sono necessari:
+Pacchetti Alpine, GRUB per Windows e il compilatore Zig (usato per compilare la GUI per Linux) vengono scaricati e messi in cache automaticamente in `build/.cache_win/` alla prima build.
 
-1. **Windows ADK + Windows PE Add-on**: fornisce l'ambiente base WinPE (`boot.wim`, `etfsboot.com`, `efisys.bin`, `oscdimg.exe`), oltre agli strumenti di sistema `DISM` e `bcdedit`.
-2. **.NET 8 SDK** (`net8.0-windows`, runtime `win-x64`): necessario per compilare e pubblicare `WinPECloner.csproj` come eseguibile self-contained single-file.
-3. **Driver Intel RST / VMD** *(opzionale ma consigliato per controller moderni)*: inserire i pacchetti driver estratti (file `.inf`, `.sys`, `.cat`, ecc., ad esempio `iaStorVD.inf`, `iaStorAC.inf`, `iaAHCIC.inf`) all'interno della cartella `Drivers/` (anche organizzati in sottocartelle come `Drivers/VMD` e `Drivers/NonVMD`). I driver vengono esclusi dal repository tramite `.gitignore`.
+### Su Linux / WSL2 / Docker
 
-### Come Compilare e Generare la ISO (`Build-TessyClone-ISO.ps1`)
-
-#### 1. Compilare l'applicazione TessyClone
-
-Pubblicare il progetto .NET 8 come eseguibile singolo standalone (`TessyClone.exe`) nella cartella `WinPE_CloneApp\publish`:
-
-```powershell
-dotnet publish .\WinPE_CloneApp\WinPECloner\WinPECloner.csproj -c Release -r win-x64 -o .\WinPE_CloneApp\publish
+```bash
+sudo bash build/build-iso.sh
+# oppure
+docker build -t tessyclone-builder . && docker run --rm -v "$PWD:/workspace" tessyclone-builder
 ```
 
-#### 2. Preparare la directory base WinPE
+### Test del motore
 
-Assicurarsi che `WinPE_Build_Work\ISO_Root` contenga i file base estratti dal Windows PE Add-on (inclusi `sources\boot.wim`, `boot\etfsboot.com`, `boot\efisys.bin`, `boot\bcd` ed `efi\microsoft\boot\bcd`).
-
-#### 3. Eseguire `Build-TessyClone-ISO.ps1`
-
-Avviare lo script PowerShell dalla root del progetto (lo script richiede automaticamente l'elevazione ai privilegi di Amministratore necessari per `DISM`):
-
-```powershell
-.\Build-TessyClone-ISO.ps1
+```bash
+go test ./...
 ```
 
-Lo script esegue automaticamente i seguenti passaggi:
-1. Monta `WinPE_Build_Work\ISO_Root\sources\boot.wim` tramite `DISM`.
-2. Inietta `TessyClone.exe`, `winpeshl.ini` e gli sfondi presenti in `assets/`.
-3. Integra ricorsivamente tutti i driver `.inf` trovati nella cartella `Drivers/`.
-4. Salva le modifiche su `boot.wim` (`/Commit`) e configura i file BCD BIOS/UEFI (`quietboot`, `bootux disabled`).
-5. Genera la ISO finale **`WinPE_Cloner_x64.iso`** con supporto Dual-Boot El Torito (BIOS + UEFI), pronta per essere scritta su chiavetta USB con Rufus o Ventoy.
+## Novità della v2 rispetto alla v1 (WinPE)
 
-#### Parametri opzionali
-
-È possibile personalizzare i percorsi passando parametri allo script:
-
-```powershell
-.\Build-TessyClone-ISO.ps1 `
-    -IsoRootDir "C:\percorso\ISO_Root" `
-    -DriversDir "C:\percorso\Drivers" `
-    -OutputIso "C:\percorso\TessyClone.iso" `
-    -OscdimgExe "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe"
-```
+| | v1 (WinPE) | v2 (Linux) |
+|---|---|---|
+| Base | Windows PE + .NET 8 | Alpine Linux + Go + C++ |
+| Dimensione ISO | ~1,8 GB | ~41 MB |
+| Copia | Raw settore per settore (con salto zeri) | Solo blocchi usati (partclone) + multicast con una sola lettura |
+| Destinazioni più piccole | No | Sì (copia a livello di file con wimlib) |
+| GUID GPT / BCD | Rigenerazione BCD | GUID preservati, BCD valido senza modifiche |
+| Disco guasto o bloccato | Ferma la clonazione | Escluso, gli altri proseguono |
+| Avvio | BIOS + UEFI | UEFI |
+| Driver Intel RST/VMD | Da integrare a mano | Inclusi nel kernel |
 
 ## Licenza
 
-Questo progetto è distribuito sotto licenza **MIT**. Vedi il file [LICENSE](LICENSE) per i dettagli.
+Distribuito sotto licenza **MIT**. Vedi [LICENSE](LICENSE).
+Le librerie incluse in `gui/third_party` (Dear ImGui, nlohmann/json) sono anch'esse MIT. Gli strumenti di sistema inclusi nella ISO (partclone, wimlib, ntfs-3g, GRUB, kernel Linux) mantengono le rispettive licenze open source.

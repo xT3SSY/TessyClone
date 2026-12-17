@@ -1,29 +1,19 @@
-# Compilazione .NET
-bin/
-obj/
-publish/
-*.exe
-*.dll
-*.pdb
+# Build temporanei e cache pacchetti Alpine/GRUB/Zig
+build/work/
+build/work_win/
+build/work_linux/
+build/.cache_win/
+build/.cache_linux/
 
-# Immagini WinPE, ISO e cartelle/file di lavoro temporanei
+# Output compilati e ISO generate
 *.iso
-*.wim
-*.esd
-mount/
-winpe_mount/
-winpe_work/
-WinPE_Build_Work/
-RE_MiniTool/
-wim_cmds.txt
-wim_commands.txt
-test_bcd.LOG*
-
-# Driver proprietari
-Drivers/*
-!Drivers/README.md
+bin/
+/tessyclone
+/tessyclone-engine
 
 # File IDE / OS
 .vs/
 .vscode/
+.idea/
 Thumbs.db
+desktop.ini

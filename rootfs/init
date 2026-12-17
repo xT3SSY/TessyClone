@@ -1,0 +1,91 @@
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+export TERM=linux
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run /tmp /mnt
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+
+# Limita il dirty page flood in RAM verso gli SSD NVMe durante clonazione 1-a-N
+# (64 MB globali erano troppo pochi con piu' NVMe in scrittura: throttling continuo dei writer)
+[ -w /proc/sys/vm/dirty_background_bytes ] && echo 67108864 > /proc/sys/vm/dirty_background_bytes 2>/dev/null || true
+[ -w /proc/sys/vm/dirty_bytes ] && echo 268435456 > /proc/sys/vm/dirty_bytes 2>/dev/null || true
+
+# Pipe fino a 16 MB per la pipeline multicast (default kernel: 1 MB)
+[ -w /proc/sys/fs/pipe-max-size ] && echo 16777216 > /proc/sys/fs/pipe-max-size 2>/dev/null || true
+
+# Silenzia log del kernel durante il caricamento rapido
+dmesg -n 1 2>/dev/null || true
+
+KVER="$(uname -r)"
+if [ -d "/lib/modules/$KVER" ]; then
+    depmod -a "$KVER" 2>/dev/null || true
+    for mod in \
+        simpledrm efifb \
+        vmd \
+        nvme-core nvme \
+        libata libahci ahci ata_piix ata_generic \
+        scsi_mod sd_mod \
+        usb-common usbcore xhci-hcd xhci-pci xhci-pci-renesas xhci-plat-hcd ehci-hcd ehci-pci ohci-hcd ohci-pci uhci-hcd \
+        typec typec_ucsi ucsi_acpi intel_pmc_mux tcpm fusb302 tps6598x typec_displayport \
+        thunderbolt intel-wmi-thunderbolt intel-xhci-usb-role-switch \
+        uas usb-storage \
+        i2c-i801 i2c-piix4 \
+        hid usbhid hid-generic i2c-hid i2c-hid-acpi hid-multitouch \
+        hid-logitech hid-logitech-dj hid-logitech-hidpp hid-microsoft hid-lenovo hid-elan hid-alps hid-apple \
+        mousedev evdev serio_raw atkbd psmouse \
+        fuse fat vfat exfat ext4 nls_cp437 nls_iso8859-1 nls_utf8
+    do
+        modprobe "$mod" 2>/dev/null || true
+    done
+fi
+
+# Regola mdev per caricare dinamicamente eventuali driver USB/HID collegati a caldo via hub USB-C
+if [ ! -e /etc/mdev.conf ] || ! grep -q 'MODALIAS' /etc/mdev.conf 2>/dev/null; then
+    mkdir -p /etc
+    printf '%s\n' '$MODALIAS=.* 0:0 660 @modprobe "$MODALIAS"' >> /etc/mdev.conf
+fi
+
+mdev -s 2>/dev/null || true
+
+# Attesa breve affinche' hub USB-C / HID / DRM / input event* siano pronti prima della GUI (max 0.6s)
+i=0
+while [ "$i" -lt 12 ]; do
+    mdev -s 2>/dev/null || true
+    if [ -e /dev/input/event0 ] && { [ -e /dev/dri/card0 ] || [ -e /dev/fb0 ]; }; then
+        break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+done
+mdev -s 2>/dev/null || true
+
+# Demone mdev in background su netlink (fallback al kernel hotplug helper se -d fallisce)
+if ! mdev -d 2>/dev/null; then
+    echo /sbin/mdev > /proc/sys/kernel/hotplug 2>/dev/null || true
+fi
+
+TTY_DEV="/dev/tty1"
+if grep -q "console=ttyS0" /proc/cmdline 2>/dev/null; then
+    TTY_DEV="/dev/ttyS0"
+fi
+
+# Avvia direttamente la GUI nativa TessyClone senza Xorg ne' login
+while true; do
+    setsid sh -c "exec /usr/bin/tessyclone </dev/null >/tmp/tessyclone-gui.log 2>&1"
+    RC=$?
+    if [ "$RC" -eq 42 ]; then
+        echo "" > "$TTY_DEV"
+        echo "[TessyClone] Shell di emergenza (F12). Digita 'exit' per riavviare la GUI TessyClone." > "$TTY_DEV"
+        setsid sh -c "exec /bin/sh <$TTY_DEV >$TTY_DEV 2>&1"
+    else
+        cat /tmp/tessyclone-gui.log > "$TTY_DEV" 2>/dev/null || true
+        echo "[TessyClone] GUI terminata (codice $RC). Premere Invio per shell o riavviare." > "$TTY_DEV"
+        setsid sh -c "exec /bin/sh <$TTY_DEV >$TTY_DEV 2>&1"
+    fi
+done
