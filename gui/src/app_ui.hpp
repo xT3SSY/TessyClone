@@ -12,9 +12,13 @@ enum class ModalKind {
     None,
     ConfirmWipe,
     ConfirmClone,
+    AskShutdown,
     Message,
     ShutdownCountdown,
 };
+
+// Secondi di attesa prima dello spegnimento automatico a fine clonazione.
+constexpr int kShutdownCountdownSec = 5;
 
 struct LogEntry {
     std::string text;
@@ -46,6 +50,7 @@ private:
 
     void OpenConfirmWipe();
     void OpenConfirmClone();
+    void AnswerShutdownPrompt(bool shutdown);
     void RenderHeaderBar(float w);
     void RenderSelectionBar(float w);
     void RenderDiskTable(float w, float table_h);
@@ -88,7 +93,8 @@ private:
     bool modal_open_pending_ = false;
     std::string modal_title_;
     std::string modal_body_;
-    int countdown_sec_ = 10;
+    std::string pending_clone_body_;
+    int countdown_sec_ = kShutdownCountdownSec;
     std::chrono::steady_clock::time_point last_countdown_tick_;
 
     std::string display_info_;

@@ -1,5 +1,6 @@
 #include "framebuffer.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -360,7 +361,170 @@ bool DisplayPresenter::Init(std::string& out_info, std::string& out_error) {
         return false;
     }
 
+    // Cursore a dimensione doppia sugli schermi ad alta risoluzione
+    cursor_scale_ = (height_ >= 1300) ? 2 : 1;
+
     return true;
+}
+
+namespace {
+
+// Freccia del mouse: 'X' = bordo nero, '.' = riempimento bianco, ' ' = trasparente. Punta in (0,0).
+constexpr int kCursorW = 12;
+constexpr int kCursorH = 19;
+const char* const kCursorShape[kCursorH] = {
+    "X           ",
+    "XX          ",
+    "X.X         ",
+    "X..X        ",
+    "X...X       ",
+    "X....X      ",
+    "X.....X     ",
+    "X......X    ",
+    "X.......X   ",
+    "X........X  ",
+    "X.........X ",
+    "X..........X",
+    "X......XXXXX",
+    "X...X..X    ",
+    "X..XX..X    ",
+    "X.X  X..X   ",
+    "XX   X..X   ",
+    "X     X..X  ",
+    "      XXXX  ",
+};
+
+} // namespace
+
+DisplayPresenter::Rect DisplayPresenter::CursorRectAt(int x, int y) const {
+    Rect r;
+    r.x0 = std::max(0, x);
+    r.y0 = std::max(0, y);
+    r.x1 = std::min(width_, x + kCursorW * cursor_scale_);
+    r.y1 = std::min(height_, y + kCursorH * cursor_scale_);
+    return r;
+}
+
+void DisplayPresenter::WriteRowSegmentLocked(int y, int x0, int x1, const uint32_t* px) {
+    const int n = x1 - x0;
+    if (n <= 0) return;
+
+    if (drm_map_ != nullptr) {
+        std::memcpy(drm_map_ + static_cast<size_t>(y) * drm_pitch_ + static_cast<size_t>(x0) * 4,
+                    px, static_cast<size_t>(n) * 4);
+        return;
+    }
+    if (fb_map_ == nullptr) return;
+
+    uint8_t* row = fb_map_ + static_cast<size_t>(y) * fb_line_len_;
+    if (fb_bpp_ == 32 && fb_red_off_ == 16 && fb_green_off_ == 8 && fb_blue_off_ == 0) {
+        std::memcpy(row + static_cast<size_t>(x0) * 4, px, static_cast<size_t>(n) * 4);
+    } else if (fb_bpp_ == 32) {
+        uint32_t* drow = reinterpret_cast<uint32_t*>(row) + x0;
+        for (int i = 0; i < n; ++i) {
+            uint32_t p = px[i];
+            uint32_t r = (p >> 16) & 0xFFu;
+            uint32_t g = (p >> 8) & 0xFFu;
+            uint32_t b = p & 0xFFu;
+            drow[i] = (r << fb_red_off_) | (g << fb_green_off_) | (b << fb_blue_off_);
+        }
+    } else if (fb_bpp_ == 24) {
+        uint8_t* drow = row + static_cast<size_t>(x0) * 3;
+        for (int i = 0; i < n; ++i) {
+            uint32_t p = px[i];
+            drow[i * 3 + 0] = static_cast<uint8_t>(p & 0xFFu);
+            drow[i * 3 + 1] = static_cast<uint8_t>((p >> 8) & 0xFFu);
+            drow[i * 3 + 2] = static_cast<uint8_t>((p >> 16) & 0xFFu);
+        }
+    } else if (fb_bpp_ == 16) {
+        uint16_t* drow = reinterpret_cast<uint16_t*>(row) + x0;
+        for (int i = 0; i < n; ++i) {
+            uint32_t p = px[i];
+            uint16_t r = static_cast<uint16_t>((p >> 19) & 0x1Fu);
+            uint16_t g = static_cast<uint16_t>((p >> 10) & 0x3Fu);
+            uint16_t b = static_cast<uint16_t>((p >> 3) & 0x1Fu);
+            drow[i] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
+        }
+    }
+}
+
+void DisplayPresenter::FlushRectsLocked(const Rect* rects, int count) {
+    if (!front_valid_ || (drm_map_ == nullptr && fb_map_ == nullptr)) return;
+
+    const Rect cur = cursor_has_pos_ ? CursorRectAt(cursor_x_, cursor_y_) : Rect{};
+    drm_clip_rect clips[4];
+    int nclips = 0;
+
+    for (int ri = 0; ri < count; ++ri) {
+        Rect r = rects[ri];
+        r.x0 = std::max(0, r.x0);
+        r.y0 = std::max(0, r.y0);
+        r.x1 = std::min(width_, r.x1);
+        r.y1 = std::min(height_, r.y1);
+        if (r.Empty()) continue;
+
+        const int n = r.x1 - r.x0;
+        if (static_cast<int>(row_tmp_.size()) < n) row_tmp_.resize(static_cast<size_t>(n));
+
+        for (int y = r.y0; y < r.y1; ++y) {
+            const uint32_t* src = front_.data() + static_cast<size_t>(y) * width_ + r.x0;
+            const uint32_t* out = src;
+            // Sovrappone il cursore solo sulle righe che lo attraversano
+            if (!cur.Empty() && y >= cur.y0 && y < cur.y1 && r.x0 < cur.x1 && r.x1 > cur.x0) {
+                std::memcpy(row_tmp_.data(), src, static_cast<size_t>(n) * 4);
+                const char* shape = kCursorShape[(y - cursor_y_) / cursor_scale_];
+                const int cx0 = std::max(r.x0, cur.x0);
+                const int cx1 = std::min(r.x1, cur.x1);
+                for (int x = cx0; x < cx1; ++x) {
+                    char c = shape[(x - cursor_x_) / cursor_scale_];
+                    if (c == 'X') {
+                        row_tmp_[x - r.x0] = 0xFF000000u;
+                    } else if (c == '.') {
+                        row_tmp_[x - r.x0] = 0xFFFFFFFFu;
+                    }
+                }
+                out = row_tmp_.data();
+            }
+            WriteRowSegmentLocked(y, r.x0, r.x1, out);
+        }
+
+        if (nclips < 4) {
+            clips[nclips++] = {static_cast<uint16_t>(r.x0), static_cast<uint16_t>(r.y0),
+                               static_cast<uint16_t>(r.x1), static_cast<uint16_t>(r.y1)};
+        }
+    }
+
+    if (drm_map_ != nullptr && nclips > 0) {
+        drm_mode_fb_dirty_cmd dirty = {};
+        dirty.fb_id = drm_fb_id_;
+        dirty.num_clips = static_cast<uint32_t>(nclips);
+        dirty.clips_ptr = reinterpret_cast<uint64_t>(clips);
+        drmIoctl(drm_fd_, DRM_IOCTL_MODE_DIRTYFB, &dirty);
+    }
+}
+
+void DisplayPresenter::SetCursorPos(int x, int y) {
+    std::lock_guard<std::mutex> lk(scan_mu_);
+    if (cursor_has_pos_ && x == cursor_x_ && y == cursor_y_) return;
+
+    Rect rects[2];
+    int count = 0;
+    if (cursor_has_pos_) {
+        rects[count++] = CursorRectAt(cursor_x_, cursor_y_);
+    }
+    cursor_x_ = x;
+    cursor_y_ = y;
+    cursor_has_pos_ = true;
+    rects[count++] = CursorRectAt(cursor_x_, cursor_y_);
+
+    // Se le due aree si sovrappongono (movimento piccolo) le unisce in un'unica scrittura
+    if (count == 2 && rects[0].x0 < rects[1].x1 && rects[1].x0 < rects[0].x1 &&
+        rects[0].y0 < rects[1].y1 && rects[1].y0 < rects[0].y1) {
+        rects[0] = {std::min(rects[0].x0, rects[1].x0), std::min(rects[0].y0, rects[1].y0),
+                    std::max(rects[0].x1, rects[1].x1), std::max(rects[0].y1, rects[1].y1)};
+        count = 1;
+    }
+    FlushRectsLocked(rects, count);
 }
 
 void DisplayPresenter::Present() {
@@ -371,75 +535,46 @@ void DisplayPresenter::Present() {
 
     const uint8_t* src = static_cast<const uint8_t*>(surface_->pixels);
     const int src_pitch = surface_->pitch;
+    const size_t row_bytes = static_cast<size_t>(width_) * 4;
 
-    if (drm_map_ != nullptr) {
-        if (static_cast<uint32_t>(src_pitch) == drm_pitch_) {
-            std::memcpy(drm_map_, src, static_cast<size_t>(drm_pitch_) * height_);
-        } else {
-            const size_t row_bytes = static_cast<size_t>(width_) * 4;
-            for (int y = 0; y < height_; ++y) {
-                std::memcpy(drm_map_ + static_cast<size_t>(y) * drm_pitch_,
-                            src + static_cast<size_t>(y) * src_pitch, row_bytes);
-            }
-        }
-        drm_clip_rect clip = {0, 0, static_cast<uint16_t>(width_), static_cast<uint16_t>(height_)};
-        drm_mode_fb_dirty_cmd dirty = {};
-        dirty.fb_id = drm_fb_id_;
-        dirty.num_clips = 1;
-        dirty.clips_ptr = reinterpret_cast<uint64_t>(&clip);
-        drmIoctl(drm_fd_, DRM_IOCTL_MODE_DIRTYFB, &dirty);
-        return;
-    }
-
-    if (fb_map_ != nullptr) {
-        if (fb_bpp_ == 32 && fb_red_off_ == 16 && fb_green_off_ == 8 && fb_blue_off_ == 0) {
-            if (static_cast<uint32_t>(src_pitch) == fb_line_len_) {
-                std::memcpy(fb_map_, src, static_cast<size_t>(fb_line_len_) * height_);
-            } else {
-                const size_t row_bytes = static_cast<size_t>(width_) * 4;
-                for (int y = 0; y < height_; ++y) {
-                    std::memcpy(fb_map_ + static_cast<size_t>(y) * fb_line_len_,
-                                src + static_cast<size_t>(y) * src_pitch, row_bytes);
-                }
-            }
-        } else if (fb_bpp_ == 32) {
-            for (int y = 0; y < height_; ++y) {
-                const uint32_t* srow = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * src_pitch);
-                uint32_t* drow = reinterpret_cast<uint32_t*>(fb_map_ + static_cast<size_t>(y) * fb_line_len_);
-                for (int x = 0; x < width_; ++x) {
-                    uint32_t p = srow[x];
-                    uint32_t r = (p >> 16) & 0xFFu;
-                    uint32_t g = (p >> 8) & 0xFFu;
-                    uint32_t b = p & 0xFFu;
-                    drow[x] = (r << fb_red_off_) | (g << fb_green_off_) | (b << fb_blue_off_);
-                }
-            }
-        } else if (fb_bpp_ == 24) {
-            for (int y = 0; y < height_; ++y) {
-                const uint32_t* srow = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * src_pitch);
-                uint8_t* drow = fb_map_ + static_cast<size_t>(y) * fb_line_len_;
-                for (int x = 0; x < width_; ++x) {
-                    uint32_t p = srow[x];
-                    drow[x * 3 + 0] = static_cast<uint8_t>(p & 0xFFu);
-                    drow[x * 3 + 1] = static_cast<uint8_t>((p >> 8) & 0xFFu);
-                    drow[x * 3 + 2] = static_cast<uint8_t>((p >> 16) & 0xFFu);
-                }
-            }
-        } else if (fb_bpp_ == 16) {
-            for (int y = 0; y < height_; ++y) {
-                const uint32_t* srow = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * src_pitch);
-                uint16_t* drow = reinterpret_cast<uint16_t*>(fb_map_ + static_cast<size_t>(y) * fb_line_len_);
-                for (int x = 0; x < width_; ++x) {
-                    uint32_t p = srow[x];
-                    uint16_t r = static_cast<uint16_t>((p >> 19) & 0x1Fu);
-                    uint16_t g = static_cast<uint16_t>((p >> 10) & 0x3Fu);
-                    uint16_t b = static_cast<uint16_t>((p >> 3) & 0x1Fu);
-                    drow[x] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
-                }
-            }
+    // Trova il rettangolo cambiato rispetto all'ultimo fotogramma mostrato.
+    // front_ viene modificato solo da questo thread, quindi il confronto può avvenire senza lock.
+    Rect dirty{width_, height_, 0, 0};
+    if (!front_valid_) {
+        dirty = {0, 0, width_, height_};
+    } else {
+        for (int y = 0; y < height_; ++y) {
+            const uint32_t* s = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(y) * src_pitch);
+            const uint32_t* f = front_.data() + static_cast<size_t>(y) * width_;
+            if (std::memcmp(s, f, row_bytes) == 0) continue;
+            int l = 0;
+            while (l < width_ && s[l] == f[l]) ++l;
+            int r = width_ - 1;
+            while (r > l && s[r] == f[r]) --r;
+            dirty.x0 = std::min(dirty.x0, l);
+            dirty.x1 = std::max(dirty.x1, r + 1);
+            dirty.y0 = std::min(dirty.y0, y);
+            dirty.y1 = y + 1;
         }
     }
+    if (dirty.Empty()) {
+        return; // niente di cambiato: nessuna scrittura sullo schermo
+    }
+
+    std::lock_guard<std::mutex> lk(scan_mu_);
+    if (!front_valid_) {
+        front_.assign(static_cast<size_t>(width_) * height_, 0u);
+    }
+    const size_t dirty_bytes = static_cast<size_t>(dirty.x1 - dirty.x0) * 4;
+    for (int y = dirty.y0; y < dirty.y1; ++y) {
+        std::memcpy(front_.data() + static_cast<size_t>(y) * width_ + dirty.x0,
+                    src + static_cast<size_t>(y) * src_pitch + static_cast<size_t>(dirty.x0) * 4,
+                    dirty_bytes);
+    }
+    front_valid_ = true;
+    FlushRectsLocked(&dirty, 1);
 }
+
 
 void DisplayPresenter::Shutdown() {
     if (renderer_) {
@@ -455,6 +590,8 @@ void DisplayPresenter::Shutdown() {
         sdl_inited_ = false;
     }
 
+    std::lock_guard<std::mutex> lk(scan_mu_);
+    front_valid_ = false;
     if (drm_map_) {
         munmap(drm_map_, drm_size_);
         drm_map_ = nullptr;

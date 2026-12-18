@@ -217,7 +217,8 @@ void TessyAppUI::Init(int display_w, int display_h, EngineClient* engine, const 
     ApplyTheme(scale_);
 
     ImGuiIO& io = ImGui::GetIO();
-    io.MouseDrawCursor = true;
+    // Il cursore è disegnato dal display (DisplayPresenter::SetCursorPos), indipendente dal ridisegno della UI.
+    io.MouseDrawCursor = false;
 
     const char* reg_paths[] = {
         "/usr/share/fonts/dejavu/DejaVuSans.ttf",
@@ -465,6 +466,7 @@ void TessyAppUI::PollDiskHotplug() {
     if (running_ || scanning_ || !engine_) return;
     if (modal_ == ModalKind::ConfirmWipe ||
         modal_ == ModalKind::ConfirmClone ||
+        modal_ == ModalKind::AskShutdown ||
         modal_ == ModalKind::ShutdownCountdown) {
         return;
     }
@@ -621,7 +623,8 @@ void TessyAppUI::OnEngineEvent(const EngineEvent& ev) {
 
         if (ev.op_name == "Clonazione" && auto_shutdown_) {
             modal_ = ModalKind::ShutdownCountdown;
-            countdown_sec_ = 10;
+            modal_title_ = "CLONAZIONE COMPLETATA";
+            countdown_sec_ = kShutdownCountdownSec;
             last_countdown_tick_ = std::chrono::steady_clock::now();
             modal_open_pending_ = true;
             return;
@@ -729,11 +732,23 @@ void TessyAppUI::OpenConfirmClone() {
         mode_note += "\nNota: le destinazioni più piccole verranno adattate preservando i GUID GPT e ridimensionando NTFS.";
     }
 
+    // Prima chiede se spegnere il PC al termine, poi mostra il riepilogo di conferma.
+    pending_clone_body_ = "SORGENTE (Master): " + src.device_path + " (" + src.model + " — " + src.total_formatted + ")\n\n"
+                        + "DESTINAZIONI (" + std::to_string(targets.size()) + "):\n" + list_txt + mode_note;
+    modal_ = ModalKind::AskShutdown;
+    modal_title_ = "SPEGNIMENTO AL TERMINE";
+    modal_body_ = "Vuoi spegnere il PC al termine?";
+    modal_open_pending_ = true;
+}
+
+void TessyAppUI::AnswerShutdownPrompt(bool shutdown) {
+    auto_shutdown_ = shutdown;
     modal_ = ModalKind::ConfirmClone;
     modal_title_ = "CONFERMA CLONAZIONE SMART";
-    modal_body_ = "SORGENTE (Master): " + src.device_path + " (" + src.model + " — " + src.total_formatted + ")\n\n"
-                + "DESTINAZIONI (" + std::to_string(targets.size()) + "):\n" + list_txt + mode_note
+    modal_body_ = pending_clone_body_
+                + "\nSpegnimento PC al termine: " + std::string(shutdown ? "SÌ" : "NO")
                 + "\n\nTutti i dischi selezionati saranno sovrascritti. Avviare la clonazione?";
+    pending_clone_body_.clear();
     modal_open_pending_ = true;
 }
 
@@ -1037,14 +1052,11 @@ void TessyAppUI::RenderActionBar(float w) {
         "Tutti insieme (Multicast)",
     };
     const char* mode_lbl = "Modalità:";
-    const char* shut_lbl = "Spegni PC al termine";
     if (font_bold_) ImGui::PushFont(font_bold_);
     float mode_lbl_w = ImGui::CalcTextSize(mode_lbl).x;
     if (font_bold_) ImGui::PopFont();
     float mode_combo_w = 225.0f * scale_;
-    float shut_w = ImGui::GetFrameHeight() + ImGui::CalcTextSize(shut_lbl).x + 12.0f * scale_;
-    float gap_cb = 12.0f * scale_;
-    float right_block_w = mode_lbl_w + 6.0f * scale_ + mode_combo_w + gap_cb + shut_w;
+    float right_block_w = mode_lbl_w + 6.0f * scale_ + mode_combo_w;
     float right_x = std::max(pad_x + 566.0f * scale_, w - pad_x - right_block_w);
     ImGui::SameLine(right_x);
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (btn_h - ImGui::GetFrameHeight()) * 0.5f);
@@ -1068,8 +1080,6 @@ void TessyAppUI::RenderActionBar(float w) {
         }
         ImGui::EndCombo();
     }
-    ImGui::SameLine(0.0f, gap_cb);
-    ImGui::Checkbox(shut_lbl, &auto_shutdown_);
     if (running_) ImGui::EndDisabled();
 
     ImGui::EndGroup();
@@ -1198,7 +1208,8 @@ void TessyAppUI::RenderModals(int display_w, int display_h) {
     }
 
     ImGui::SetNextWindowPos(ImVec2(display_w * 0.5f, display_h * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(std::min(static_cast<float>(display_w) - 40.0f, 680.0f * scale_), 0.0f));
+    const float modal_w = (modal_ == ModalKind::AskShutdown) ? 420.0f * scale_ : 680.0f * scale_;
+    ImGui::SetNextWindowSize(ImVec2(std::min(static_cast<float>(display_w) - 40.0f, modal_w), 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * scale_, 18.0f * scale_));
 
     if (ImGui::BeginPopupModal("ModalDialog", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoTitleBar)) {
@@ -1228,6 +1239,16 @@ void TessyAppUI::RenderModals(int display_w, int display_h) {
                 ImGui::IsKeyPressed(ImGuiKey_Enter)) {
                 modal_ = ModalKind::None;
                 ImGui::CloseCurrentPopup();
+            }
+        } else if (modal_ == ModalKind::AskShutdown) {
+            if (ColoredButton("Sì", ImVec2(140.0f * scale_, btn_h), kColGreen, kColGreenHover, kColGreenActive, true, font_bold_)) {
+                ImGui::CloseCurrentPopup();
+                AnswerShutdownPrompt(true);
+            }
+            ImGui::SameLine(0.0f, 12.0f * scale_);
+            if (ColoredButton("No", ImVec2(140.0f * scale_, btn_h), kColGrayBtn, kColGrayHover, kColGrayActive, true, font_bold_)) {
+                ImGui::CloseCurrentPopup();
+                AnswerShutdownPrompt(false);
             }
         } else if (modal_ == ModalKind::ShutdownCountdown) {
             if (ColoredButton("Spegni Ora", ImVec2(160.0f * scale_, btn_h), kColRed, kColRedHover, kColRedActive, true, font_bold_)) {

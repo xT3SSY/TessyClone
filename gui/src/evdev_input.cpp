@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -166,12 +167,29 @@ void EvdevInput::Init(int screen_w, int screen_h) {
     screen_h_ = std::max(1, screen_h);
     cursor_x_ = static_cast<float>(screen_w_) * 0.5f;
     cursor_y_ = static_cast<float>(screen_h_) * 0.5f;
+    cursor_x_pub_.store(cursor_x_);
+    cursor_y_pub_.store(cursor_y_);
     ScanDevices();
     topology_changed_ = false;
     last_scan_ms_ = NowMs();
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        InputOp op;
+        op.kind = InputOp::Kind::MousePos;
+        op.a = cursor_x_;
+        op.b = cursor_y_;
+        queued_ops_.push_back(op);
+    }
+    stop_ = false;
+    thread_ = std::thread(&EvdevInput::ThreadMain, this);
 }
 
 void EvdevInput::Shutdown() {
+    stop_ = true;
+    cv_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
     for (auto& d : devices_) {
         if (d.fd >= 0) {
             close(d.fd);
@@ -257,6 +275,8 @@ void EvdevInput::ScanDevices() {
     if (changed) {
         topology_changed_ = true;
     }
+    std::lock_guard<std::mutex> lk(mu_);
+    UpdateSummaryLocked();
 }
 
 bool EvdevInput::TryOpenDevice(const std::string& path, uint64_t rdev) {
@@ -355,7 +375,7 @@ bool EvdevInput::TryOpenDevice(const std::string& path, uint64_t rdev) {
     return true;
 }
 
-void EvdevInput::HandleKey(InputDevice& dev, uint16_t code, int32_t value, ImGuiIO& io) {
+void EvdevInput::HandleKey(InputDevice& dev, uint16_t code, int32_t value, OpRecorder& io) {
     const bool down = (value != 0);
 
     if (code == BTN_LEFT) {
@@ -390,8 +410,9 @@ void EvdevInput::HandleKey(InputDevice& dev, uint16_t code, int32_t value, ImGui
                 int span = dev.has_mt_pos ? (dev.mt_x_max - dev.mt_x_min) : (dev.abs_x_max - dev.abs_x_min);
                 int max_tap_travel = std::max(12, span / 35);
                 if (dev.finger_down && !dev.two_finger_scroll && dur < 240 && dev.pad_travel <= max_tap_travel) {
+                    // Pressione + rilascio: la coda di ImGui li distribuisce su due fotogrammi.
                     io.AddMouseButtonEvent(0, true);
-                    pending_tap_release_frames_ = 2;
+                    io.AddMouseButtonEvent(0, false);
                 }
                 dev.finger_down = false;
                 dev.pad_has_prev = false;
@@ -448,21 +469,175 @@ void EvdevInput::HandleKey(InputDevice& dev, uint16_t code, int32_t value, ImGui
     }
 }
 
-void EvdevInput::PollEvents(ImGuiIO& io) {
-    uint64_t now = NowMs();
-    if (now - last_scan_ms_ >= 1000) {
-        ScanDevices();
-        last_scan_ms_ = now;
-    }
+// ---------------------------------------------------------------------------
+// Registrazione eventi per ImGui (thread di input) e riapplicazione (thread principale)
+// ---------------------------------------------------------------------------
 
-    if (pending_tap_release_frames_ > 0) {
-        pending_tap_release_frames_--;
-        if (pending_tap_release_frames_ == 0) {
-            io.AddMouseButtonEvent(0, false);
+void EvdevInput::OpRecorder::AddMousePosEvent(float x, float y) {
+    // Più movimenti consecutivi valgono come uno solo: conta solo l'ultima posizione.
+    if (!ops.empty() && ops.back().kind == InputOp::Kind::MousePos) {
+        ops.back().a = x;
+        ops.back().b = y;
+        return;
+    }
+    InputOp op;
+    op.kind = InputOp::Kind::MousePos;
+    op.a = x;
+    op.b = y;
+    ops.push_back(op);
+}
+
+void EvdevInput::OpRecorder::AddMouseButtonEvent(int button, bool down) {
+    InputOp op;
+    op.kind = InputOp::Kind::MouseButton;
+    op.i = button;
+    op.down = down;
+    ops.push_back(op);
+    urgent = true;
+}
+
+void EvdevInput::OpRecorder::AddKeyEvent(ImGuiKey key, bool down) {
+    InputOp op;
+    op.kind = InputOp::Kind::Key;
+    op.i = static_cast<int>(key);
+    op.down = down;
+    ops.push_back(op);
+    urgent = true;
+}
+
+void EvdevInput::OpRecorder::AddInputCharacter(unsigned int c) {
+    InputOp op;
+    op.kind = InputOp::Kind::Char;
+    op.i = static_cast<int>(c);
+    ops.push_back(op);
+    urgent = true;
+}
+
+void EvdevInput::OpRecorder::AddMouseWheelEvent(float wh, float wv) {
+    InputOp op;
+    op.kind = InputOp::Kind::Wheel;
+    op.a = wh;
+    op.b = wv;
+    ops.push_back(op);
+    urgent = true;
+}
+
+void EvdevInput::PollEvents(ImGuiIO& io) {
+    std::vector<InputOp> ops;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        ops.swap(queued_ops_);
+        urgent_pending_ = false;
+    }
+    for (const auto& op : ops) {
+        switch (op.kind) {
+            case InputOp::Kind::MousePos:
+                io.AddMousePosEvent(op.a, op.b);
+                break;
+            case InputOp::Kind::MouseButton:
+                io.AddMouseButtonEvent(op.i, op.down);
+                break;
+            case InputOp::Kind::Key:
+                io.AddKeyEvent(static_cast<ImGuiKey>(op.i), op.down);
+                break;
+            case InputOp::Kind::Char:
+                io.AddInputCharacter(static_cast<unsigned int>(op.i));
+                break;
+            case InputOp::Kind::Wheel:
+                io.AddMouseWheelEvent(op.a, op.b);
+                break;
         }
     }
+}
 
-    bool pos_changed = false;
+bool EvdevInput::WaitForUrgentInput(int timeout_ms) {
+    if (timeout_ms <= 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return urgent_pending_;
+    }
+    std::unique_lock<std::mutex> lk(mu_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [this] {
+        return urgent_pending_ || stop_.load();
+    });
+}
+
+uint64_t EvdevInput::MillisSinceLastActivity() const {
+    uint64_t last = last_activity_ms_.load();
+    uint64_t now = NowMs();
+    return now > last ? now - last : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Thread di input
+// ---------------------------------------------------------------------------
+
+void EvdevInput::ThreadMain() {
+    std::vector<pollfd> pfds;
+    while (!stop_.load()) {
+        uint64_t now = NowMs();
+        if (now - last_scan_ms_ >= 1000) {
+            ScanDevices();
+            last_scan_ms_ = now;
+        }
+
+        pfds.clear();
+        for (const auto& d : devices_) {
+            if (d.fd >= 0) {
+                pfds.push_back({d.fd, POLLIN, 0});
+            }
+        }
+        // Attesa bloccante sui dispositivi: si sveglia appena arriva un evento.
+        // Timeout breve per rilevare dispositivi collegati a caldo e la richiesta di chiusura.
+        if (pfds.empty()) {
+            usleep(100 * 1000);
+            continue;
+        }
+        int pr = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 100);
+        if (pr <= 0) {
+            continue;
+        }
+
+        OpRecorder rec;
+        bool pos_changed = false;
+        ProcessPendingInput(rec, pos_changed);
+
+        if (!rec.ops.empty()) {
+            last_activity_ms_.store(NowMs());
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (const auto& op : rec.ops) {
+                    if (op.kind == InputOp::Kind::MousePos && !queued_ops_.empty() &&
+                        queued_ops_.back().kind == InputOp::Kind::MousePos) {
+                        queued_ops_.back() = op;
+                    } else {
+                        queued_ops_.push_back(op);
+                    }
+                }
+                if (rec.urgent) {
+                    urgent_pending_ = true;
+                }
+            }
+            if (rec.urgent) {
+                cv_.notify_all();
+            }
+        }
+
+        if (pos_changed && cursor_cb_) {
+            cursor_cb_(static_cast<int>(std::lround(cursor_x_)), static_cast<int>(std::lround(cursor_y_)));
+        }
+    }
+}
+
+// Accelerazione del puntatore: movimenti lenti restano precisi (1:1),
+// movimenti rapidi vengono amplificati fino a ~2,2x per attraversare lo schermo con poco spostamento.
+void EvdevInput::ApplyPointerDelta(float dx, float dy) {
+    const float speed = std::sqrt(dx * dx + dy * dy);
+    const float gain = 1.0f + std::clamp((speed - 2.0f) * 0.08f, 0.0f, 1.2f);
+    cursor_x_ += dx * gain;
+    cursor_y_ += dy * gain;
+}
+
+void EvdevInput::ProcessPendingInput(OpRecorder& io, bool& pos_changed) {
     float wheel_v = 0.0f;
     float wheel_h = 0.0f;
     bool disconnected = false;
@@ -484,6 +659,9 @@ void EvdevInput::PollEvents(ImGuiIO& io) {
                 }
                 break;
             }
+            if (r == 0) {
+                break;
+            }
             size_t count = static_cast<size_t>(r) / sizeof(input_event);
             for (size_t i = 0; i < count; ++i) {
                 const input_event& ev = evs[i];
@@ -491,11 +669,9 @@ void EvdevInput::PollEvents(ImGuiIO& io) {
                     HandleKey(dev, ev.code, ev.value, io);
                 } else if (ev.type == EV_REL) {
                     if (ev.code == REL_X) {
-                        cursor_x_ += static_cast<float>(ev.value);
-                        pos_changed = true;
+                        dev.rel_acc_x += ev.value;
                     } else if (ev.code == REL_Y) {
-                        cursor_y_ += static_cast<float>(ev.value);
-                        pos_changed = true;
+                        dev.rel_acc_y += ev.value;
                     } else if (ev.code == REL_WHEEL_HI_RES) {
                         wheel_v += static_cast<float>(ev.value) / 120.0f;
                     } else if (ev.code == REL_WHEEL && !dev.has_wheel_hires) {
@@ -535,8 +711,14 @@ void EvdevInput::PollEvents(ImGuiIO& io) {
                             dev.pad_cur_y = ev.value;
                         }
                     }
-                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && dev.is_touchpad) {
-                    if (dev.finger_down) {
+                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                    if (dev.rel_acc_x != 0 || dev.rel_acc_y != 0) {
+                        ApplyPointerDelta(static_cast<float>(dev.rel_acc_x), static_cast<float>(dev.rel_acc_y));
+                        dev.rel_acc_x = 0;
+                        dev.rel_acc_y = 0;
+                        pos_changed = true;
+                    }
+                    if (dev.is_touchpad && dev.finger_down) {
                         if (!dev.pad_has_prev) {
                             dev.pad_last_x = dev.pad_cur_x;
                             dev.pad_last_y = dev.pad_cur_y;
@@ -554,11 +736,10 @@ void EvdevInput::PollEvents(ImGuiIO& io) {
                             if (dev.two_finger_scroll) {
                                 float scroll_delta = -static_cast<float>(dy) / static_cast<float>(span_y) * 24.0f;
                                 wheel_v += scroll_delta;
-                            } else {
+                            } else if (dx != 0 || dy != 0) {
                                 float scale_x = static_cast<float>(screen_w_) * 1.15f / static_cast<float>(span_x);
                                 float scale_y = static_cast<float>(screen_h_) * 1.15f / static_cast<float>(span_y);
-                                cursor_x_ += static_cast<float>(dx) * scale_x;
-                                cursor_y_ += static_cast<float>(dy) * scale_y;
+                                ApplyPointerDelta(static_cast<float>(dx) * scale_x, static_cast<float>(dy) * scale_y);
                                 pos_changed = true;
                             }
                         }
@@ -573,13 +754,17 @@ void EvdevInput::PollEvents(ImGuiIO& io) {
                                       [](const InputDevice& d) { return d.fd < 0; }),
                        devices_.end());
         topology_changed_ = true;
+        std::lock_guard<std::mutex> lk(mu_);
+        UpdateSummaryLocked();
     }
 
     if (pos_changed) {
         cursor_x_ = std::clamp(cursor_x_, 0.0f, static_cast<float>(screen_w_ - 1));
         cursor_y_ = std::clamp(cursor_y_, 0.0f, static_cast<float>(screen_h_ - 1));
+        cursor_x_pub_.store(cursor_x_);
+        cursor_y_pub_.store(cursor_y_);
+        io.AddMousePosEvent(cursor_x_, cursor_y_);
     }
-    io.AddMousePosEvent(cursor_x_, cursor_y_);
 
     if (wheel_v != 0.0f || wheel_h != 0.0f) {
         io.AddMouseWheelEvent(wheel_h, wheel_v);
@@ -587,18 +772,24 @@ void EvdevInput::PollEvents(ImGuiIO& io) {
 }
 
 bool EvdevInput::ConsumeF12Pressed() {
-    bool v = f12_pressed_;
-    f12_pressed_ = false;
-    return v;
+    return f12_pressed_.exchange(false);
 }
 
 bool EvdevInput::ConsumeTopologyChanged() {
-    bool v = topology_changed_;
-    topology_changed_ = false;
-    return v;
+    return topology_changed_.exchange(false);
+}
+
+int EvdevInput::OpenDeviceCount() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return device_count_;
 }
 
 std::string EvdevInput::DeviceSummary() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return summary_;
+}
+
+void EvdevInput::UpdateSummaryLocked() {
     int mice = 0, pads = 0, kbds = 0;
     for (const auto& d : devices_) {
         if (d.is_rel_mouse || d.is_abs_direct) mice++;
@@ -607,5 +798,6 @@ std::string EvdevInput::DeviceSummary() const {
     }
     char buf[128];
     std::snprintf(buf, sizeof(buf), "Input evdev: %d mouse, %d touchpad, %d tastiere", mice, pads, kbds);
-    return buf;
+    summary_ = buf;
+    device_count_ = static_cast<int>(devices_.size());
 }

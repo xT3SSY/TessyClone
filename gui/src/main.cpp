@@ -5,6 +5,7 @@
 #include <thread>
 
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <imgui_impl_sdlrenderer2.h>
 #include <SDL2/SDL.h>
 
@@ -25,6 +26,8 @@ int main(int argc, char** argv) {
     }
 
     EvdevInput input;
+    // Il thread di input sposta il cursore sullo schermo appena arriva un movimento.
+    input.SetCursorCallback([&display](int x, int y) { display.SetCursorPos(x, y); });
     input.Init(display.Width(), display.Height());
 
     EngineClient engine;
@@ -48,10 +51,35 @@ int main(int argc, char** argv) {
     TessyAppUI ui;
     ui.Init(display.Width(), display.Height(), &engine, disp_info, input.DeviceSummary());
 
-    auto prev_time = std::chrono::steady_clock::now();
+    display.SetCursorPos(static_cast<int>(input.CursorX()), static_cast<int>(input.CursorY()));
+
+    // Ritmo di ridisegno: 30 fps mentre l'utente interagisce, 10 fps a riposo (sufficienti per
+    // avanzamento e conto alla rovescia). Click e tasti svegliano subito il ciclo; il cursore
+    // invece si muove sempre in tempo reale grazie al thread di input.
+    using Clock = std::chrono::steady_clock;
+    constexpr auto kActiveFrame = std::chrono::milliseconds(33);
+    constexpr auto kIdleFrame = std::chrono::milliseconds(100);
+    constexpr uint64_t kActiveWindowMs = 1500;
+
+    auto prev_time = Clock::now();
+    auto last_frame = prev_time - kIdleFrame;
 
     while (!ui.ShouldQuit()) {
-        auto now = std::chrono::steady_clock::now();
+        // Se ImGui ha ancora eventi in coda (es. pressione e rilascio nello stesso istante) ridisegna subito.
+        const bool queued_input = ImGui::GetCurrentContext()->InputEventsQueue.Size > 0;
+        if (!queued_input) {
+            const auto interval = (input.MillisSinceLastActivity() < kActiveWindowMs) ? kActiveFrame : kIdleFrame;
+            const auto next_frame = last_frame + interval;
+            const auto wait_now = Clock::now();
+            if (wait_now < next_frame) {
+                const int wait_ms = static_cast<int>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(next_frame - wait_now).count());
+                input.WaitForUrgentInput(wait_ms);
+            }
+        }
+        last_frame = Clock::now();
+
+        auto now = Clock::now();
         float dt = std::chrono::duration<float>(now - prev_time).count();
         prev_time = now;
         io.DeltaTime = std::clamp(dt, 1.0f / 240.0f, 0.1f);
@@ -83,9 +111,6 @@ int main(int argc, char** argv) {
         SDL_RenderClear(display.Renderer());
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), display.Renderer());
         display.Present();
-
-        // ~60 FPS loop senza consumare 100% CPU durante clonazione I/O
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
 
     bool drop_to_shell = ui.ShouldExitToShell();

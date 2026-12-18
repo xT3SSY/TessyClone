@@ -177,3 +177,32 @@ func TestFilterDmesgDiagnostics_ExcludesLostAsyncPageWritePreservesCritical(t *t
 		}
 	}
 }
+
+func TestWriteReportFile_ReplacesAndKeepsSingleReport(t *testing.T) {
+	dir := t.TempDir()
+	old := filepath.Join(dir, "Report_2026-12-01_10-00-00.txt")
+	if err := os.WriteFile(old, []byte("vecchio"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReportFile(dir, reportFileName, []byte("primo")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReportFile(dir, reportFileName, []byte("ultimo")); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != reportFileName {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("attesi solo %s, trovati %v", reportFileName, names)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, reportFileName))
+	if string(data) != "ultimo" {
+		t.Fatalf("contenuto = %q, atteso l'ultimo report", data)
+	}
+}

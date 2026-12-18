@@ -386,26 +386,61 @@ func findExistingMount(devPath string) (mountPoint string, readOnly bool) {
 	return "", false
 }
 
-func writeReportToMount(mountDir, fileName string, content []byte) error {
-	reportDir := filepath.Join(mountDir, "TessyClone_Reports")
-	if err := os.MkdirAll(reportDir, 0755); err != nil {
+// reportFileName è il nome fisso del report: ogni nuova clonazione sostituisce il precedente,
+// così sulla chiavetta resta sempre un solo report, quello dell'ultima sessione.
+const reportFileName = "TessyClone_Report.txt"
+
+// isOldReportFile riconosce i report delle versioni precedenti (Report_<data>.txt) da eliminare.
+func isOldReportFile(name string) bool {
+	low := strings.ToLower(name)
+	return strings.HasPrefix(low, "report_") && strings.HasSuffix(low, ".txt")
+}
+
+// writeReportFile scrive il report in modo atomico (file temporaneo + rinomina) sostituendo
+// quello esistente, e rimuove eventuali vecchi report con data nel nome.
+func writeReportFile(dir, fileName string, content []byte) error {
+	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	fullPath := filepath.Join(reportDir, fileName)
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	fullPath := filepath.Join(dir, fileName)
+	tmpPath := fullPath + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Write(content); err != nil {
 		_ = f.Close()
+		_ = os.Remove(tmpPath)
 		return err
 	}
 	_ = f.Sync()
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, fullPath); err != nil {
+		// Alcuni filesystem non sostituiscono un file esistente con rename: rimuove e riprova.
+		_ = os.Remove(fullPath)
+		if err2 := os.Rename(tmpPath, fullPath); err2 != nil {
+			_ = os.Remove(tmpPath)
+			return err2
+		}
+	}
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() && e.Name() != fileName && isOldReportFile(e.Name()) {
+				_ = os.Remove(filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	return nil
+}
+
+func writeReportToMount(mountDir, fileName string, content []byte) error {
+	if err := writeReportFile(filepath.Join(mountDir, "TessyClone_Reports"), fileName, content); err != nil {
 		return err
 	}
 	SyncDisks()
-	_ = exec.Command("sync").Run()
 	return nil
 }
 
@@ -448,7 +483,7 @@ func tryWriteToUSBPartition(cand writableUSBCandidate, fileName string, content 
 // GenerateAndSaveReport costruisce il report .txt della sessione e tenta di salvarlo sulla chiavetta USB di avvio
 // (cartella TessyClone_Reports), ripiegando su /tmp con un avviso in console se la partizione di boot è in sola lettura.
 func GenerateAndSaveReport(data CloneReportData, logFn func(string)) {
-	fileName := fmt.Sprintf("Report_%s.txt", data.EndTime.Format("2006-01-02_15-04-05"))
+	fileName := reportFileName
 	lsblkOut, dmesgOut := collectSystemDiagnostics()
 	reportText := BuildReportText(data, lsblkOut, dmesgOut)
 	reportBytes := []byte(reportText)
@@ -474,7 +509,7 @@ func GenerateAndSaveReport(data CloneReportData, logFn func(string)) {
 
 	// Fallback in /tmp con avviso giallo in console
 	tmpPath := filepath.Join("/tmp", fileName)
-	if err := os.WriteFile(tmpPath, reportBytes, 0644); err != nil {
+	if err := writeReportFile("/tmp", fileName, reportBytes); err != nil {
 		logFn(fmt.Sprintf("[ERRORE] Impossibile salvare il report in %s: %v", tmpPath, err))
 		return
 	}

@@ -22,7 +22,7 @@ La v2 è una riscrittura completa: la vecchia versione basata su **WinPE / C#** 
 1. **Scarica** la ISO.
 2. **Scrivila** su una chiavetta USB con **Rufus** (schema partizione **GPT**, destinazione **UEFI**) oppure copiala su **Ventoy**.
 3. **Avvia** il PC dalla chiavetta (menu di boot UEFI). Se l'avvio viene bloccato, **disattiva il Secure Boot** dal BIOS/UEFI.
-4. Scegli il **disco sorgente**, spunta le **destinazioni**, scegli la modalità e premi **Clona su Selezionati**.
+4. Scegli il **disco sorgente**, spunta le **destinazioni**, scegli la modalità e premi **Clona su Selezionati**. Rispondi **Sì/No** alla domanda sullo spegnimento e conferma.
 
 **Requisiti:** PC x86_64 con firmware **UEFI** (l'avvio Legacy/BIOS non è supportato).
 
@@ -59,11 +59,11 @@ Con le modalità a gruppi, i dischi vengono ordinati in automatico: prima gli NV
 - **Controlli di sicurezza**: la sorgente non può mai essere scelta come destinazione; capienza e dimensione dei settori vengono verificate prima di iniziare.
 
 ### Interfaccia e strumenti
-- Interfaccia grafica nativa a schermo intero (framebuffer/DRM, senza Xorg), con mouse, tastiera e touchscreen.
+- Interfaccia grafica nativa a schermo intero (framebuffer/DRM, senza Xorg), con mouse, tastiera, touchpad e touchscreen. Il cursore è gestito da un thread dedicato e si muove in tempo reale, con accelerazione del puntatore.
 - Avanzamento in tempo reale: percentuale, velocità media mobile, tempo trascorso, tempo stimato e stato di ogni disco.
 - **Pulisci Dischi**: cancella completamente le destinazioni selezionate (TRIM + wipefs + azzeramento GPT/MBR).
-- **Spegni PC al termine**, con conto alla rovescia di 10 secondi annullabile.
-- **Report di sessione**: al termine viene salvato un file `.txt` con dischi, esiti, velocità e diagnostica (`lsblk`, `dmesg`) nella cartella `TessyClone_Reports` della chiavetta (o in `/tmp` se la chiavetta è in sola lettura).
+- **Spegnimento al termine**: dopo **Clona su Selezionati** un prompt chiede *"Vuoi spegnere il PC al termine?"* (Sì/No). Con Sì, a fine clonazione parte un conto alla rovescia di 5 secondi, annullabile.
+- **Report di sessione**: al termine viene salvato `TessyClone_Report.txt` con data, dischi, esiti, velocità e diagnostica (`lsblk`, `dmesg`) nella cartella `TessyClone_Reports` della chiavetta (o in `/tmp` se la chiavetta è in sola lettura). Il report viene sostituito a ogni clonazione: ne resta sempre uno solo, il più recente.
 - Scorciatoie: **F5** aggiorna l'elenco dischi, **F12** apre una shell di emergenza.
 - Supporto a controller **Intel VMD/RST**, NVMe, SATA/AHCI, USB (UAS) e Thunderbolt, hub e periferiche USB-C.
 
