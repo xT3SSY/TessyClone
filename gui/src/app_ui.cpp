@@ -212,7 +212,8 @@ void TessyAppUI::Init(int display_w, int display_h, EngineClient* engine, const 
 
     float sx = static_cast<float>(display_w) / 1280.0f;
     float sy = static_cast<float>(display_h) / 780.0f;
-    scale_ = std::clamp(std::min(sx, sy), 0.85f, 1.85f);
+    // Minimo 0.6: anche a 800x600 / 1024x768 l'interfaccia deve stare tutta nello schermo.
+    scale_ = std::clamp(std::min(sx, sy), 0.6f, 3.0f);
 
     ApplyTheme(scale_);
 

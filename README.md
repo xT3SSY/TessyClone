@@ -59,7 +59,7 @@ Con le modalità a gruppi, i dischi vengono ordinati in automatico: prima gli NV
 - **Controlli di sicurezza**: la sorgente non può mai essere scelta come destinazione; capienza e dimensione dei settori vengono verificate prima di iniziare.
 
 ### Interfaccia e strumenti
-- Interfaccia grafica nativa a schermo intero (framebuffer/DRM, senza Xorg), con mouse, tastiera, touchpad e touchscreen. Il cursore è gestito da un thread dedicato e si muove in tempo reale, con accelerazione del puntatore.
+- Interfaccia grafica nativa a schermo intero (framebuffer/DRM, senza Xorg), con mouse, tastiera, touchpad e touchscreen. Il cursore è gestito da un thread dedicato e si muove in tempo reale, con accelerazione del puntatore. All'avvio viene impostata la risoluzione nativa dello schermo (`video=efifb:auto`) e l'interfaccia si ridimensiona in automatico, da 800x600 fino al 4K.
 - Avanzamento in tempo reale: percentuale, velocità media mobile, tempo trascorso, tempo stimato e stato di ogni disco.
 - **Pulisci Dischi**: cancella completamente le destinazioni selezionate (TRIM + wipefs + azzeramento GPT/MBR).
 - **Spegnimento al termine**: dopo **Clona su Selezionati** un prompt chiede *"Vuoi spegnere il PC al termine?"* (Sì/No). Con Sì, a fine clonazione parte un conto alla rovescia di 5 secondi, annullabile.
